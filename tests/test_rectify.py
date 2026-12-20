@@ -7,7 +7,7 @@ from app.vision.pjura import (PjuraBank, outline_foreshortening, outline_skew, r
                               rectification_needed)
 from app.vision.rectify import (RECTIFY_PARAMETERS, TileGeometry, face_quad, min_area_quad, order_image_quad,
                                 order_quad, quad_aspect, rectify_tile, rectify_tile_aspect, top_face_outline,
-                                warp_top_face)
+                                top_face_views, warp_top_face)
 
 
 def tile_patch(width=30, height=70, glyph=True):
@@ -308,6 +308,30 @@ def test_sheared_side_river_face_is_warped_upright_with_true_proportions():
         assert np.mean(np.min(upright, axis=2) > 200) > .75
     portrait = warp_top_face(patch, geometry, 0).pixels
     assert portrait.shape[0] > portrait.shape[1]
+
+
+def test_pixel_views_share_opposite_projections_without_changing_pixels(monkeypatch):
+    from app.vision import rectify
+
+    patch = tile_patch()
+    geometry = top_face_outline(patch)
+    turns = (270, 0, 90, 180)
+    expected = [warp_top_face(patch, geometry, angle).pixels for angle in turns]
+    calls = []
+    warp = cv2.warpPerspective
+
+    def counted_warp(*args, **kwargs):
+        calls.append(args[2])
+        return warp(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "warpPerspective", counted_warp)
+    monkeypatch.setattr(rectify, "background_normalized", lambda *_: pytest.fail("unused normalization"))
+    views = list(top_face_views(patch, geometry, turns))
+    assert len(calls) == 2
+    assert [angle for angle, _ in views] == list(turns)
+    for (_, pixels), reference in zip(views, expected):
+        assert pixels.flags.c_contiguous and pixels.dtype == np.uint8
+        np.testing.assert_array_equal(pixels, reference)
 
 
 def test_dense_glyph_does_not_split_the_face():

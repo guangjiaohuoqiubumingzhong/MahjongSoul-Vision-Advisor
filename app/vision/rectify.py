@@ -25,8 +25,8 @@ strip under or beside the face), so warping it leaves the glyph off-centre and
 sheared. :func:`top_face_outline` / :func:`warp_top_face` are the correction
 used for classification: they separate the bright top face from the darker
 side face, fit only that face, and warp it to an upright crop shaped like the
-frontal hand tiles the classifier already reads reliably. Each requested
-quarter turn gets its own warp, so a sideways (called / riichi) tile is
+frontal hand tiles the classifier already reads reliably. Opposite turns
+share the same perspective warp. A sideways (called / riichi) tile is
 flattened to a landscape rectangle first and then turned upright instead of
 being squashed into portrait proportions.
 
@@ -516,6 +516,32 @@ def top_face_outline(patch: np.ndarray, parameters: dict | None = None) -> TileG
     return merged
 
 
+def _project_top_face(patch, geometry, landscape, parameters):
+    """Perspective depends only on the target rectangle, before rotation."""
+    width, height = (int(value) for value in parameters["face_output_size"])
+    if landscape:
+        width, height = height, width
+    inset = float(parameters["face_output_inset"])
+    dx, dy = inset * width, inset * height
+    target = np.array([[dx, dy], [width - 1 - dx, dy], [width - 1 - dx, height - 1 - dy],
+                       [dx, height - 1 - dy]], np.float32)
+    transform = cv2.getPerspectiveTransform(np.asarray(geometry.quad, np.float32), target)
+    warped = cv2.warpPerspective(patch, transform, (width, height), flags=cv2.INTER_CUBIC,
+                                 borderMode=cv2.BORDER_REPLICATE)
+    return warped, transform
+
+
+def top_face_views(patch: np.ndarray, geometry: TileGeometry, rotations):
+    """Yield only the pixels the classifier consumes, in the requested order."""
+    projections = {}
+    for degrees in rotations:
+        turns = (int(degrees) // 90) % 4
+        landscape = turns % 2
+        if landscape not in projections:
+            projections[landscape], _ = _project_top_face(patch, geometry, landscape, RECTIFY_PARAMETERS)
+        yield degrees, np.ascontiguousarray(np.rot90(projections[landscape], turns), np.uint8)
+
+
 def warp_top_face(patch: np.ndarray, geometry: TileGeometry, degrees: int = 0,
                   parameters: dict | None = None) -> RectifiedTile:
     """Warp a fitted top face upright for one quarter-turn hypothesis.
@@ -525,17 +551,8 @@ def warp_top_face(patch: np.ndarray, geometry: TileGeometry, degrees: int = 0,
     rectangle first, so the turn produces true portrait proportions.
     """
     parameters = {**RECTIFY_PARAMETERS, **(parameters or {})}
-    width, height = (int(value) for value in parameters["face_output_size"])
     turns = (int(degrees) // 90) % 4
-    if turns % 2:
-        width, height = height, width
-    inset = float(parameters["face_output_inset"])
-    dx, dy = inset * width, inset * height
-    target = np.array([[dx, dy], [width - 1 - dx, dy], [width - 1 - dx, height - 1 - dy],
-                       [dx, height - 1 - dy]], np.float32)
-    transform = cv2.getPerspectiveTransform(np.asarray(geometry.quad, np.float32), target)
-    warped = cv2.warpPerspective(patch, transform, (width, height), flags=cv2.INTER_CUBIC,
-                                 borderMode=cv2.BORDER_REPLICATE)
+    warped, transform = _project_top_face(patch, geometry, turns % 2, parameters)
     upright = np.ascontiguousarray(np.rot90(warped, turns), np.uint8)
     return RectifiedTile(upright, background_normalized(upright, parameters), geometry.quad,
                          transform, int(degrees) % 360, geometry)
@@ -553,7 +570,8 @@ FACE_TINT = {"blue_minus_red": (-10.0, 6.0), "green_minus_red": 5.0}
 
 def _face_pixels(patch: np.ndarray, geometry: TileGeometry | None) -> np.ndarray:
     if geometry is not None:
-        return warp_top_face(patch, geometry, 0).pixels
+        warped, _ = _project_top_face(patch, geometry, False, RECTIFY_PARAMETERS)
+        return np.ascontiguousarray(warped, np.uint8)
     return patch
 
 

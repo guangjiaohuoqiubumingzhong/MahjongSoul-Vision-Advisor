@@ -37,6 +37,19 @@ class StaticRecognizer:
             from .river_polygons import RiverPolygonReader
             self.river_polygons = RiverPolygonReader(config,self.bank)
 
+    def _prefetch_text(self, pixels):
+        if not isinstance(self.text_reader, TextReader) or self.text_reader.cache_size < 2:
+            return
+        height, width = pixels.shape[:2]
+        requests = []
+        for region in self.config["regions"].values():
+            if region["kind"] != "text":
+                continue
+            x, y, w, h = pixel_rect(region["rect"], width, height)
+            crop = rotate(pixels[y:y+h, x:x+w], region.get("rotation", 0))
+            requests.append((crop, region["field"], self.config["thresholds"]["ocr"]))
+        self.text_reader.prefetch(requests)
+
     def recognize(self, pixels: np.ndarray, metadata: dict | None = None) -> dict:
         started = time.perf_counter()
         # Larger same-aspect clients (e.g. 1920x1080) are laid out at the
@@ -60,6 +73,7 @@ class StaticRecognizer:
             result["tile_classifier"] = deepcopy(self.bank.tile_classifier_info)
         result["action_timer"] = detect_timer(pixels, self.config.get("action_timer"), self.text_reader)
         result["self_wind"] = self.wind_reader.read(pixels)
+        self._prefetch_text(pixels)
         # "window_content" is the window's own rendering: nothing drawn above it.
         if metadata.get("capture_quality") not in (None, "unoccluded", "window_content"):
             result["issues"].append({"reason": "capture_requires_manual_review",

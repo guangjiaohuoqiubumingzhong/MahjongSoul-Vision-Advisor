@@ -15,7 +15,7 @@ from app.state.events import BASE, base
 from .config import VisionError
 from .acceptance import candidate_acceptance, dominant_candidate_config
 from .rectify import (RECTIFY_PARAMETERS, face_tint, five_colour, five_verdict, min_area_quad, quad_ratio,
-                      quad_skew, top_face_outline, warp_top_face)
+                      quad_skew, top_face_outline, top_face_views)
 from .templates import rotate
 
 UPSTREAM_REPO = "pjura/mahjong_soul_vision"
@@ -56,6 +56,11 @@ def file_sha256(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _pixel_digest(pixels):
+    """Hash C-order bytes directly, packing strided image slices only once."""
+    return hashlib.sha256(np.ascontiguousarray(pixels)).digest()
 
 
 def verify_acceleration(manifest_path,manifest,provider):
@@ -320,7 +325,7 @@ class PjuraBank:
 
     def _predictions(self, crops):
         with self.lock:
-            keys = [(crop.shape, hashlib.sha256(crop.tobytes()).digest()) for crop in crops]
+            keys = [(crop.shape, _pixel_digest(crop)) for crop in crops]
             missing = {}
             for key, crop in zip(keys, crops):
                 if key not in self._cache:
@@ -352,8 +357,8 @@ class PjuraBank:
         if self.rectification != "rectified" or geometry is None:
             views += [("original", degrees, rotate(crop, degrees)) for degrees in rotations]
         if geometry is not None:
-            views += [("top_face", degrees, warp_top_face(crop, geometry, degrees).pixels)
-                      for degrees in rotations]
+            views.extend(("top_face", degrees, pixels)
+                         for degrees, pixels in top_face_views(crop, geometry, rotations))
         return views, geometry
 
     def classify_many(self, crops, role, threshold, margin, rotations=(0,), *, kinds=("tile", "back"),
@@ -362,13 +367,16 @@ class PjuraBank:
         if model_crops is not None and len(model_crops) != len(crops):
             raise VisionError("高分辨率裁切数量与检测框不一致。")
         def pixel_key(pixels):
-            return (pixels.shape, pixels.dtype.str, hashlib.sha256(pixels.tobytes()).digest())
+            return (pixels.shape, pixels.dtype.str, _pixel_digest(pixels))
         policy=(role,threshold,margin,tuple(rotations),tuple(kinds),self.threshold,
                 self.margin_threshold,self.rectification,self.rectification_skip_roles,
                 id(self.legacy),id(self.model),id(self.sideways_verifier),
                 tuple(sorted(self.dominant_candidate.items())) if self.dominant_candidate is not None else None)
-        keys=[(policy,pixel_key(crop),pixel_key(source))
-              for crop,source in zip(crops,model_crops if model_crops is not None else crops)]
+        keys = []
+        for i, crop in enumerate(crops):
+            key = pixel_key(crop)
+            source = crop if model_crops is None else model_crops[i]
+            keys.append((policy, key, key if source is crop else pixel_key(source)))
         with self.lock:
             missing={}
             for index,key in enumerate(keys):
