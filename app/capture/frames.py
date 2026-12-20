@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import hashlib
+import os
 from pathlib import Path
 import time
 
@@ -42,6 +43,10 @@ def save_capture_config(directory: Path, config: dict) -> Path:
     directory.mkdir(parents=True,exist_ok=True)
     digest = config_digest(config)
     path = directory/f"capture-config-{digest}.json"
+    # Leave room for the .tmp + rename on Windows without long-path support.
+    # The path is only a locator: validate the full digest even for short names.
+    if os.name == "nt" and len(str(path.absolute()).encode("utf-16-le")) >= 2 * 260:
+        path = directory/f"capture-config-{digest[:24]}.json"
     if path.exists():
         try:
             if config_digest(json.loads(path.read_text(encoding="utf-8"))) != digest:

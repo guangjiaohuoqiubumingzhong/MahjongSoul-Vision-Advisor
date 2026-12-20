@@ -362,6 +362,9 @@ class StaticRecognizer:
                     # Grouping may settle one unsure tile from the meld's
                     # structure, so completeness is decided after it.
                     blocked = any(output.get(key) for key in ("unresolved_components", "boundary_fragments"))
+                    if (not blocked and name in ("meld_left", "meld_right")
+                            and any(i["label"] == "?" for i in output["items"])):
+                        _recheck_red_pin_meld(output, crop, region)
                     output["complete"] = (not blocked and all(item["label"] != "?" for item in output["items"])
                                           and all(group["status"] == "confirmed" for group in output["groups"]))
             result["regions"][name] = output
@@ -737,6 +740,98 @@ def closed_kan_labels(items):
         if red == 0:
             result[0] += "r"
     return result
+
+
+def _red_pin_pips(face):
+    """Check the four corners and centre of a rectified red five of circles."""
+    hue, saturation, value = cv2.split(cv2.cvtColor(face, cv2.COLOR_BGR2HSV))
+    ink = ((hue < 10) | (hue > 165)) & (saturation > 40) & (value > 60)
+    _, _, stats, centres = cv2.connectedComponentsWithStats(ink.astype(np.uint8))
+    h, w = ink.shape
+    large = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= .025 * w * h) + 1
+    if len(large) != 5:
+        return None
+    blobs = stats[large]
+    areas = blobs[:, cv2.CC_STAT_AREA]
+    ratios = blobs[:, cv2.CC_STAT_WIDTH] / blobs[:, cv2.CC_STAT_HEIGHT]
+    fill = areas / (blobs[:, cv2.CC_STAT_WIDTH] * blobs[:, cv2.CC_STAT_HEIGHT])
+    if (areas.sum() < .88 * ink.sum() or areas.min() < .32 * areas.max()
+            or np.any((ratios < .65) | (ratios > 1.45)) or np.min(fill) < .38):
+        return None
+    points = centres[large] / np.array([w, h])
+    ordered = points[np.argsort(points[:, 1])]
+    top, bottom = (row[np.argsort(row[:, 0])] for row in (ordered[:2], ordered[3:]))
+    middle = ordered[2]
+    for row in (top, bottom):
+        if (not .31 <= row[1, 0] - row[0, 0] <= .64 or abs(row[1, 1] - row[0, 1]) > .1
+                or abs(row[:, 0].mean() - middle[0]) > .1):
+            return None
+    if (np.max(np.abs(top[:, 0] - bottom[:, 0])) > .15
+            or not .18 <= middle[1] - top[:, 1].mean() <= .36
+            or not .18 <= bottom[:, 1].mean() - middle[1] <= .36
+            or np.max(np.abs(middle - .5)) > .14):
+        return None
+    return {"centres": points.tolist(), "areas": areas.tolist()}
+
+
+def _recheck_red_pin_meld(output, crop, region):
+    """Only repair a single unconfirmed, upright red five in a unique visible chi."""
+    from .kan import row_geometry
+    from .rectify import face_tint, five_colour, five_verdict, top_face_outline, warp_top_face
+
+    items = output["items"]
+    unknown = [i for i, item in enumerate(items) if item["label"] == "?"]
+    if (len(unknown) != 1 or output.get("backs") or output.get("unresolved_components")
+            or output.get("boundary_fragments") or any(i["label"] in ("back", "5pr") for i in items)):
+        return
+    index = unknown[0]
+    item = items[index]
+    legacy = item.get("legacy_evidence") or {}
+    net = item.get("pjura_evidence") or {}
+    if (item.get("reason") != "pjura_low_confidence" or item.get("background_candidate")
+            or item.get("horizontal") is True
+            or legacy.get("label") not in ("?", "5pr") or not net.get("face_fitted")
+            or not (net.get("face_tint") or {}).get("neutral")):
+        return
+    # A competing *accepted* reading is never overridden. A rejected template
+    # needs a supporting neural proposal or a red-five lead in the template bank.
+    red_choices = [entry["label"] for entry in legacy.get("alternatives", [])[:2]]
+    if legacy.get("best_label") != "5pr" and not (item.get("best_label") == "5p" and "5pr" in red_choices):
+        return
+    x, y, w, h = item["canonical_bbox"]
+    if min(w, h) < 16 or w >= h or x < 0 or y < 0 or x+w > crop.shape[1] or y+h > crop.shape[0]:
+        return
+    body = crop[y:y+h, x:x+w]
+    outline = top_face_outline(body)
+    if outline is None or not face_tint(body, outline)["neutral"]:
+        return
+    colour = five_colour(body, outline)
+    if five_verdict("5p", colour) != "red":
+        return
+    pips = _red_pin_pips(warp_top_face(body, outline).pixels)
+    if pips is None:
+        return
+    # Test a private copy. Grouping can mutate its input even on a failed trial.
+    trial = deepcopy(items)
+    candidate = trial[index]
+    candidate.update(label="5pr", reason=None, horizontal=False, orientation_confirmed=True,
+                     orientation_status="confirmed_by_meld_geometry", orientation_source="meld_geometry",
+                     face_rotation=0, identity_rotation=0, acceptance_policy="red_pin_pips_and_unique_chi",
+                     red_pin_evidence={"pips": pips, "colour": colour, "previous_reason": item["reason"]})
+    if len(_meld_partitions(sorted(trial, key=lambda i: i["canonical_bbox"][0]))) != 1:
+        return
+    groups = group_melds(trial, region)
+    if not groups or any(g["status"] != "confirmed" for g in groups):
+        return
+    group = next((g for g in groups if any(i is candidate for i in g["items"])), None)
+    if not group or group["type"] != "chi" or not row_geometry(group["items"]):
+        return
+    if any(i.get("horizontal") is None for i in group["items"]):
+        return
+    called = [i for i in group["items"] if i.get("horizontal") is True]
+    if len(called) != 1 or not called[0].get("orientation_confirmed"):
+        return
+    output.update(items=trial, groups=groups)
 
 
 def group_melds(items: list[dict], region: dict) -> list[dict]:
