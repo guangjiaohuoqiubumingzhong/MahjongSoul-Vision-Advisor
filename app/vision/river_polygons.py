@@ -11,6 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .acceptance import candidate_acceptance
 from .config import VisionError
 from .detector import river_slots
 from .pjura import PjuraBank
@@ -70,6 +71,42 @@ class RiverPolygonReader:
         self.fixed=PjuraBank(bank.legacy,{**config["tile_classifier"],"rectification":"off",
                                          "dominant_candidate":None},model=bank.model)
 
+    def _verify_upright(self, match, fixed, raw, face):
+        """Recheck an occupied, aligned slot without promoting a weak ViT score."""
+        verifier = getattr(self.original, "sideways_verifier", None)
+        if (verifier is None or match.get("reason") != "pjura_low_confidence"
+                or match.get("label") != "?" or fixed.get("reason") != "pjura_low_confidence"
+                or match.get("background_candidate")):
+            return match
+        label = match.get("best_label")
+        primary = match.get("pjura_evidence") or {}
+        template = match.get("legacy_evidence") or {}
+        votes = template.get("classifier_evidence") or {}
+        # A blank face or the colour of a five cannot be settled by shape alone.
+        if (not label or label in {"P", "?", "back"} or label.startswith("5")
+                or primary.get("view") != "original" or primary.get("face_rotation") != 0
+                or not primary.get("face_fitted") or not (primary.get("face_tint") or {}).get("neutral")
+                or primary.get("label") != label or primary.get("margin", 0) < self.original.margin_threshold
+                or template.get("label") != label or template.get("face_rotation") != 0
+                or template.get("acceptance_policy") != "unanimous_train_svm_and_existing_template_proposal"
+                or not votes.get("accepted") or votes.get("votes") != [label] * 3):
+            return match
+        # Respect any competing view that would pass the existing acceptance rules.
+        for candidate in [fixed, *primary.get("views", {}).values()]:
+            if (candidate.get("best_label", candidate.get("label")) != label
+                    and candidate_acceptance(candidate, self.original.threshold,
+                                             self.original.margin_threshold, self.original.dominant_candidate)):
+                return match
+        checks = {}
+        for name, pixels in (("body", raw), ("calibrated_face", face)):
+            check = verifier.verify_upright(pixels)
+            if not check["accepted"] or check.get("label") != label:
+                return match
+            checks[name] = check
+        return {**match, "label": label, "reason": None, "orientation_confirmed": True,
+                "face_rotation": 0, "identity_rotation": 0, "orientation_source": "calibrated_river_slot",
+                "acceptance_policy": "upright_river_glyph_consensus", "upright_glyph": checks}
+
     def classify(self, name, region, reference, native, boxes, threshold, margin, *, raw_model_crops=None):
         from .recognizer import mark_sideways_by_shape
         slots=river_slots(boxes,region["grid"])
@@ -104,10 +141,13 @@ class RiverPolygonReader:
             indices.append(i);warped.append(face);legacy.append(reference[by:by+bh,bx:bx+bw])
             evidence[i]={"manifest_sha256":self.sha256,"quad_local":quad.tolist(),"slot":slot,
                          "row_shift_cells":shift,"presence":presence,"model_input_size":[64,94]}
+        uncertain = {}
         if indices:
             matches=self.fixed.classify_many(legacy,name,threshold,margin,(0,),model_crops=warped)
-            for i,match in zip(indices,matches):
-                if match["label"]=="?":continue
+            for i,match,raw,face in zip(indices,matches,legacy,warped):
+                if match["label"]=="?":
+                    uncertain[i] = (match, raw, face)
+                    continue
                 results[i]={**match,"face_rotation":0,"identity_rotation":0,"orientation_confirmed":True,
                             "orientation_source":"calibrated_river_slot","fixed_polygon":evidence[i]}
         fallback=[i for i,result in enumerate(results) if result is None]
@@ -121,5 +161,9 @@ class RiverPolygonReader:
                 native_crops.append(raw_model_crops[i] if raw_model_crops is not None else native[top:bottom,left:right])
             matches=self.original.classify_many(ref_crops,name,threshold,margin,(0,90,270),model_crops=native_crops)
             for i,match in zip(fallback,matches):
+                if i in uncertain and match.get("label") == "?":
+                    match = self._verify_upright(match, *uncertain[i])
+                    if match["label"] != "?":
+                        match = {**match, "fixed_polygon": evidence[i]}
                 results[i]={**match,"fixed_polygon_fallback":"uncertain_or_special_geometry"}
         return results

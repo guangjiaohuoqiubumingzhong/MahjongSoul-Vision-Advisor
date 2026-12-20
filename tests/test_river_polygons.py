@@ -96,6 +96,81 @@ def test_a_grey_side_in_half_an_empty_slot_does_not_become_a_white_dragon():
     assert face_presence(face)["occupied"]
 
 
+def _uncertain_reading(label):
+    return {
+        "label": "?", "reason": "pjura_low_confidence", "best_label": label,
+        "score": .38, "margin": .22, "orientation_confirmed": False,
+        "pjura_evidence": {"label": label, "view": "original", "face_rotation": 0,
+                           "face_fitted": True, "face_tint": {"neutral": True}, "margin": .22},
+        "legacy_evidence": {
+            "label": label, "face_rotation": 0,
+            "acceptance_policy": "unanimous_train_svm_and_existing_template_proposal",
+            "classifier_evidence": {"accepted": True, "votes": [label] * 3},
+        },
+    }
+
+
+@pytest.mark.parametrize("label", ["4p", "8s"])
+def test_upright_recheck_uses_both_crops_without_overwriting_the_network_score(tmp_path, label):
+    cfg, bank, *_ = fixture(tmp_path)
+    candidate = _uncertain_reading(label)
+    before = deepcopy(candidate)
+    calls = []
+    def verify(pixels):
+        calls.append(pixels.shape[:2])
+        return {"accepted": True, "label": label}
+    bank.sideways_verifier = SimpleNamespace(verify_upright=verify)
+    bank.margin_threshold, bank.threshold, bank.dominant_candidate = .04, .9, None
+    bank.classify_many = lambda *a, **k: [candidate]
+    reader = RiverPolygonReader(cfg, bank)
+    reader.fixed.classify_many = lambda *a, **k: [_uncertain_reading("2p")]
+    pixels = np.full((180, 200, 3), 225, np.uint8)
+    got, = reader.classify("river_self", cfg["regions"]["river_self"], pixels, pixels, [[8, 8, 29, 46]], .9, .04)
+    assert calls == [(46, 29), (94, 64)]
+    assert got["label"] == label and got["orientation_confirmed"] and got["face_rotation"] == 0
+    assert got["score"] == .38 and got["acceptance_policy"] == "upright_river_glyph_consensus"
+    assert got["fixed_polygon"]["slot"] == [0, 0] and got["reason"] is None
+    assert candidate == before
+
+
+@pytest.mark.parametrize("case", [
+    "empty", "sideways", "blank", "five", "hidden", "tint", "no_outline", "conflict", "weak_margin",
+    "other_template", "split_votes", "no_verifier", "fixed_competitor", "face_competitor",
+    "weak_body", "different_glyph", "weak_face",
+])
+def test_uncertain_river_glyph_requires_all_evidence(tmp_path, case):
+    cfg, bank, *_ = fixture(tmp_path)
+    label = {"blank": "P", "five": "5p", "hidden": "back"}.get(case, "4p")
+    candidate = _uncertain_reading(label)
+    fixed = _uncertain_reading("2p")
+    checks = []
+    def verify(pixels):
+        checks.append(pixels.shape)
+        return {"accepted": case != ("weak_body" if len(checks) == 1 else "weak_face"),
+                "label": "2p" if case == "different_glyph" and len(checks) == 2 else label}
+    bank.sideways_verifier = None if case == "no_verifier" else SimpleNamespace(verify_upright=verify)
+    bank.margin_threshold, bank.threshold = .04, .9
+    bank.dominant_candidate = {"minimum_confidence": .5, "minimum_ratio": 3}
+    bank.classify_many = lambda *a, **k: [candidate]
+    reader = RiverPolygonReader(cfg, bank)
+    reader.fixed.classify_many = lambda *a, **k: [fixed]
+    primary, template = candidate["pjura_evidence"], candidate["legacy_evidence"]
+    if case == "tint": primary["face_tint"]["neutral"] = False
+    if case == "no_outline": primary["face_fitted"] = False
+    if case == "conflict": candidate["reason"] = "pjura_rectification_disagrees"
+    if case == "weak_margin": primary["margin"] = .01
+    if case == "other_template": template["label"] = "7s"
+    if case == "split_votes": template["classifier_evidence"]["votes"][1] = "7s"
+    if case == "fixed_competitor": fixed.update(score=.75, margin=.65)
+    if case == "face_competitor": primary["views"] = {"top_face": {"label": "6p", "score": .94, "margin": .91}}
+    pixels = np.full((180, 200, 3), 0 if case == "empty" else 225, np.uint8)
+    box = [8, 12, 45, 30] if case == "sideways" else [8, 8, 29, 46]
+    got, = reader.classify("river_self", cfg["regions"]["river_self"], pixels, pixels, [box], .9, .04)
+    assert got["label"] == "?" and not got["orientation_confirmed"]
+    if case in {"empty", "sideways"}:
+        assert not checks
+
+
 @pytest.mark.parametrize("mutation",["hash","layout","coefficients","corners","slot_order"])
 def test_changed_calibration_or_layout_is_rejected(tmp_path,mutation):
     cfg,bank,*_,path=fixture(tmp_path)
