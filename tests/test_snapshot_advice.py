@@ -17,7 +17,7 @@ from app.state.snapshot import build_snapshot, SnapshotError, digest
 from app.vision.config import load_config
 from app.vision.detector import concealed_back_mask
 from app.vision.turn import parse_timer, detect_timer, WindReader
-from app.ui.advice import AdvicePanel, parse_melds, meld_text
+from app.ui.advice import AdvicePanel, panel_message, parse_melds, meld_text
 from app.ui.tile_text import parse_tiles
 from conftest import ROOT, load_sample
 
@@ -249,6 +249,32 @@ def fake_service(stable_frames=1):
     o=unit_observation(); backend=FakeBackend()
     r=SimpleNamespace(recognize=lambda p,m:deepcopy(o))
     return ScreenshotAdvice(config(),recognizer=r,backend=backend,stable_frames=stable_frames),o,backend
+
+
+@pytest.mark.parametrize("name,source,clipped,seat", [
+    ("meld_left", "meld_3", True, "上家"),
+    ("meld_right", "meld_1", True, "下家"),
+    ("meld_left", "meld_3", False, None),
+    ("meld_self", "meld_0", True, None),
+    ("meld_top", "meld_2", True, None),
+    ("river_left", "river_3", True, None),
+])
+def test_tile_back_hint_only_for_clipped_side_melds(name, source, clipped, seat):
+    service, observation, backend = fake_service()
+    regions = observation["regions"]
+    regions[name] = regions.pop(source)
+    regions[name]["complete"] = False
+    if clipped:
+        regions[name]["boundary_fragments"] = [{"reason": "clipped_candidate_at_region_boundary"}]
+
+    result = service.process(None)
+    assert result["status"] == "needs_confirmation"
+    assert result["recommendation"] is None and backend.calls == 0
+    message = panel_message(format_advice(result))
+    if seat:
+        assert seat in message and "默认牌背" in message
+    else:
+        assert name in message and "默认牌背" not in message
 
 
 def test_live_stability_cache_and_timer_loss_clear_recommendation():
