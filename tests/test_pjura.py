@@ -97,6 +97,31 @@ def test_pjura_is_primary_even_when_template_disagrees_and_cache_isolated():
     assert wrapped.training_games == {"local-train"}
 
 
+def test_strided_crops_reuse_exact_pixel_keys_and_hash_shared_input_once(monkeypatch):
+    from app.vision import pjura
+    import hashlib
+
+    model = Model()
+    wrapped = bank(model=model, rectification="off")
+    pixels = crop()[::-1, 1:-1]
+    assert not pixels.flags.c_contiguous
+    assert pjura._pixel_digest(pixels) == hashlib.sha256(pixels.tobytes()).digest()
+    first = wrapped.classify(pixels, "hand", .9, .04)
+    digest = pjura._pixel_digest
+    calls = []
+
+    def counted_digest(array):
+        calls.append(array.shape)
+        return digest(array)
+
+    monkeypatch.setattr(pjura, "_pixel_digest", counted_digest)
+    assert wrapped.classify(pixels.copy(), "hand", .9, .04) == first
+    assert calls == [pixels.shape]
+    pixels[0, 0, 0] ^= 1
+    wrapped.classify(pixels, "hand", .9, .04)
+    assert len(model.seen) == 2
+
+
 def blank():
     """A face with no strokes: stroke colour cannot decide red or ordinary."""
     return np.full((40, 30, 3), 230, np.uint8)

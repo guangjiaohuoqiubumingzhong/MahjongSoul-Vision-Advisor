@@ -4,9 +4,11 @@ import hashlib
 import json
 import math
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 import re
+from threading import Lock
 
 import cv2
 import numpy as np
@@ -40,6 +42,8 @@ class TextReader:
             raise ValueError("文字缓存数量不能为负数。")
         self.cache_size = cache_size
         self._read_cache = OrderedDict()
+        self._glyph_cache = OrderedDict()
+        self._glyph_lock = Lock()
         import onnxruntime as ort
         path = Path(manifest)
         if not path.is_file():
@@ -62,12 +66,41 @@ class TextReader:
             self._infer(np.full((48,320,3),127,np.uint8))
             self._warmed=True
 
+    @staticmethod
+    def _pixel_key(pixels):
+        return (pixels.shape, pixels.dtype.str, hashlib.sha256(np.ascontiguousarray(pixels)).digest())
+
+    def prefetch(self, requests):
+        """Warm independent table fields in parallel, committing in request order.
+
+        Workers share the CPU inference session but never touch the field LRU.
+        Leave small batches and small/disabled caches to the ordinary read path.
+        """
+        if self.cache_size < 2:
+            return
+        batch = {}
+        for pixels, field, threshold in requests:
+            key = (field, threshold, self._pixel_key(pixels))
+            batch[key] = (pixels, field, threshold)
+            if len(batch) > self.cache_size:
+                return
+        missing = [key for key in batch if key not in self._read_cache]
+        if len(missing) < 2:
+            return
+        with ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
+            jobs = {key: pool.submit(self._read, *batch[key]) for key in missing}
+            results = {key: job.result() for key, job in jobs.items()}
+        # Touch hits before eviction so a full cache cannot evict this frame.
+        for key in batch:
+            if key in results:
+                self._read_cache[key] = results[key]
+            self._read_cache.move_to_end(key)
+        while len(self._read_cache) > self.cache_size:
+            self._read_cache.popitem(last=False)
+
     def read(self, pixels: np.ndarray, field: str, threshold: float) -> dict:
-        # Only identical pixels/field/threshold from this model instance reuse
-        # OCR. A changed score or counter is always evaluated again. The bounded
-        # cache stores independent dictionaries so consumer edits cannot leak.
-        key = (field, threshold, pixels.shape, pixels.dtype.str,
-               hashlib.sha256(pixels.tobytes()).digest())
+        # Only identical pixels/field/threshold from this model instance reuse OCR.
+        key = (field, threshold, self._pixel_key(pixels))
         if key in self._read_cache:
             self._read_cache.move_to_end(key)
             return deepcopy(self._read_cache[key])
@@ -103,6 +136,24 @@ class TextReader:
                 "score_kind": "ocr_recognition_score_not_probability"}
 
     def _infer(self, pixels: np.ndarray) -> tuple[str, float]:
+        # Countdown and button crops also call _infer directly. Cache only
+        # immutable raw readings, keeping field validation and thresholds separate.
+        if not self.cache_size:
+            return self._run_model(pixels)
+        key = self._pixel_key(pixels)
+        with self._glyph_lock:
+            if key in self._glyph_cache:
+                self._glyph_cache.move_to_end(key)
+                return self._glyph_cache[key]
+        result = self._run_model(pixels)
+        with self._glyph_lock:
+            self._glyph_cache[key] = result
+            self._glyph_cache.move_to_end(key)
+            while len(self._glyph_cache) > self.cache_size:
+                self._glyph_cache.popitem(last=False)
+        return result
+
+    def _run_model(self, pixels: np.ndarray) -> tuple[str, float]:
         height, width = pixels.shape[:2]
         resized_width = math.ceil(48*width/height)
         padded_width = max(320, resized_width)
