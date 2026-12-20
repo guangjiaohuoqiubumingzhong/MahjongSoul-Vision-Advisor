@@ -112,6 +112,12 @@ def build_snapshot(observation, config, corrections=None, context=None, legal_id
         if name in corrections:
             return deepcopy(corrections[name])
         if not r["complete"]:
+            if name in ("meld_left", "meld_right") and any(
+                fragment.get("reason") == "clipped_candidate_at_region_boundary"
+                for fragment in r.get("boundary_fragments", [])
+            ):
+                seat = "上家" if name == "meld_left" else "下家"
+                raise SnapshotError(f"{seat}副露区识别不完整。若使用了自定义牌背皮肤，请换回默认牌背后重试。")
             raise SnapshotError(f"请核对 {name}：识别不完整（面板“核对当前局面”可修改该区域）。")
         if r["kind"] == "text":
             return deepcopy(r["text"]["value"])
