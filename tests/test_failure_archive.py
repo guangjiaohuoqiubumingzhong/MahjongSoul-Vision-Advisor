@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from app.capture import frames as capture_frames
 from app.capture.frames import Frame, config_digest, load_image
 from app.failure_archive import RecognitionFailureArchive
 
@@ -184,3 +185,26 @@ def test_archive_rejects_a_changed_capture_configuration(tmp_path):
         archive.save([(frame, reading("river_right"))] * 2, frame, reading("river_right"),
                      config=config, action_index=1, action_serial=1)
     assert not list(tmp_path.rglob("manifest.json"))
+
+
+@pytest.mark.parametrize("length", [259, 260, 261])
+def test_windows_config_path_shortens_only_at_limit(tmp_path, monkeypatch, length):
+    # Simulate Windows naming on other platforms without changing pathlib's OS.
+    monkeypatch.setattr(capture_frames, "os", SimpleNamespace(name="nt"))
+    config = {"version": "test"}
+    digest = config_digest(config)
+    filename = f"capture-config-{digest}.json"
+    sample = tmp_path / "归档🀄" / filename
+    padding = length - len(str(sample.absolute()).encode("utf-16-le")) // 2
+    if padding < 0:
+        pytest.skip("Test directory already exceeds the requested boundary")
+    directory = sample.parent.with_name(sample.parent.name + "x" * padding)
+    path = capture_frames.save_capture_config(directory, config)
+    assert path.name == (filename if length < 260 else f"capture-config-{digest[:24]}.json")
+    assert capture_frames.save_capture_config(directory, config) == path
+    assert not list(directory.glob("*.tmp"))
+    assert config_digest(json.loads(path.read_text(encoding="utf-8"))) == digest
+    assert capture_frames.save_capture_config(directory, {"version": "other"}) != path
+    path.write_text('{"version":"changed"}', encoding="utf-8")
+    with pytest.raises(capture_frames.CaptureError, match="修改"):
+        capture_frames.save_capture_config(directory, config)
