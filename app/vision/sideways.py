@@ -66,10 +66,17 @@ class SidewaysVerifier:
         self.lock = threading.RLock()
 
     def verify(self,pixels):
+        return self._verify_rotations(pixels, POLICY["rotations"])
+
+    def verify_upright(self, pixels):
+        """A calibrated upright slot needs agreement in both vertical orientations."""
+        return self._verify_rotations(pixels, (0, 180))
+
+    def _verify_rotations(self, pixels, rotations):
         result = {"accepted":False,"manifest_sha256":self.sha256,
                   "score_kind":"glyph_similarity_and_unanimous_votes_not_probability","readings":[]}
         with self.lock:
-            for degrees in POLICY["rotations"]:
+            for degrees in rotations:
                 feature = descriptor(rotate(pixels,degrees),HIGHLIGHT_FACE_PARAMETERS)
                 if feature is None:
                     return {**result,"reason":"missing_glyph_outline"}
